@@ -1,6 +1,7 @@
 # mcp-ward
 
 [![CI](https://github.com/duc99nd/mcp-ward/actions/workflows/ci.yml/badge.svg)](https://github.com/duc99nd/mcp-ward/actions/workflows/ci.yml)
+[![crates.io](https://img.shields.io/crates/v/mcp-ward.svg)](https://crates.io/crates/mcp-ward)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Sponsor](https://img.shields.io/github/sponsors/duc99nd?label=Sponsor&logo=githubsponsors&color=ea4aaa)](https://github.com/sponsors/duc99nd)
 
@@ -24,7 +25,13 @@ Static config scanning catches issues before install, but a remote or dynamicall
 
 ## Installation
 
-### From GitHub (Rust 1.85+)
+### From crates.io (Rust 1.85+)
+
+```bash
+cargo install mcp-ward
+```
+
+### From source (latest `main`)
 
 ```bash
 cargo install --git https://github.com/duc99nd/mcp-ward
