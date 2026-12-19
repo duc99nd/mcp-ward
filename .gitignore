@@ -1,0 +1,5 @@
+/target
+.DS_Store
+*.jsonl
+*.lock.json
+!tests/**/*.lock.json

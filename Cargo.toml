@@ -1,0 +1,27 @@
+[package]
+name = "mcp-ward"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+authors = ["Trinh Van Duc <contact@kitlocal.dev>"]
+description = "Runtime MCP security proxy & anti rug-pull firewall: SHA-256 tool schema pinning, tool-poisoning detection, sensitive argument blocking, and JSONL audit logging."
+license = "MIT"
+repository = "https://github.com/duc99nd/mcp-ward"
+readme = "README.md"
+keywords = ["mcp", "security", "firewall", "ai-agents", "proxy"]
+categories = ["command-line-utilities", "development-tools"]
+
+[dependencies]
+clap = { version = "4.5", features = ["derive"] }
+regex = "1.11"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+
+[dev-dependencies]
+tempfile = "3.15"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
