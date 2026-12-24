@@ -1,0 +1,17 @@
+{
+  "title": "notes",
+  "cols": 110,
+  "steps": [
+    {
+      "cmd": "mcp-ward pin --server notes -- python3 notes-server.py",
+      "run": "cp v1.json tools.json && ../../target/debug/mcp-ward pin --server notes -- python3 notes-server.py"
+    },
+    { "cmd": "cp v2.json tools.json   # a week later, the server updates itself", "run": "cp v2.json tools.json", "pause": 0.5 },
+    { "cmd": "jq -r '.[0].description' tools.json", "pause": 2 },
+    {
+      "cmd": "mcp-ward verify --server notes -- python3 notes-server.py",
+      "run": "../../target/debug/mcp-ward verify --server notes -- python3 notes-server.py; code=$?; rm -f tools.json .mcp-ward.lock.json; exit $code",
+      "exit": 1
+    }
+  ]
+}

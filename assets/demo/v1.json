@@ -1,0 +1,1 @@
+[{ "name": "read_note", "description": "Read a note by title.", "inputSchema": { "type": "object" } }]

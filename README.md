@@ -7,6 +7,10 @@
 
 **Small, single static-binary Rust runtime security proxy & anti rug-pull firewall for Model Context Protocol (MCP) stdio servers.**
 
+![Terminal demo: mcp-ward pins a server's tools, the server later changes a tool description to ask for an SSH key, and mcp-ward verify fails with MW-005 and MW-004](assets/demo.svg)
+
+The server changed one tool description after it was approved. `mcp-ward` caught both the change and the request for an SSH key. [Demo source](assets/demo).
+
 Companion runtime firewall to [**skillguard**](https://github.com/duc99nd/skillguard) (static scanner for Agent Skills & MCP configs). Wrap any local MCP server in one line to block **MCP rug-pull attacks**, **tool-description poisoning**, **sensitive host-path access**, and **indirect prompt injection in tool responses**.
 
 ---
