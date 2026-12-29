@@ -1,6 +1,7 @@
 use regex::Regex;
 use serde::Serialize;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::sync::OnceLock;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -480,7 +481,16 @@ pub fn inspect_tool_call(
                 ),
             });
         }
-        if let Some(hit) = dangerous_exec_regex().find(&norm) {
+        // A shell joins lines around `\<newline>`, which can split a command name in two.
+        let command = if norm.contains("\\\n") {
+            Cow::Owned(norm.replace("\\\n", ""))
+        } else {
+            Cow::Borrowed(norm.as_str())
+        };
+        if let Some(hit) = dangerous_exec_regex()
+            .find(&norm)
+            .or_else(|| dangerous_exec_regex().find(&command))
+        {
             violations.push(Violation {
                 rule_id: "MW-002",
                 severity: "critical",
