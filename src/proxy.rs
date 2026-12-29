@@ -8,10 +8,10 @@ use crate::lockfile::{
     Lockfile, ServerLock, diff_tool_hashes, extract_tool_hashes, find_duplicate_tool_names,
 };
 use serde_json::{Value, json};
-use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::{BufRead, BufReader, Read, Stdout, Write};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -21,6 +21,12 @@ pub const DEFAULT_HANDSHAKE_TIMEOUT_SECS: u64 = 30;
 
 /// Maximum size of a single line read from the server during `pin`/`verify`.
 pub const MAX_FETCH_LINE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Maximum number of `tools/list` pages followed during `pin`/`verify`.
+pub const MAX_TOOL_PAGES: usize = 1000;
+
+/// How long a wrapped server may keep running after it closed its stdout.
+const CHILD_EXIT_GRACE: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
 pub struct ProxyConfig {
@@ -36,7 +42,20 @@ pub struct ProxyConfig {
 struct PendingRequest {
     method: String,
     tool_name: Option<String>,
+    /// `params.cursor` of a `tools/list` request for a later page.
+    cursor: Option<String>,
     started_at: Instant,
+}
+
+/// The `tools/list` listing being paged through. Its pages belong together: names must be unique
+/// across all of them, and trust-on-first-use covers all of them.
+#[derive(Debug, Default)]
+struct Listing {
+    /// Cursor the server handed out for the next page.
+    next_cursor: Option<String>,
+    names: BTreeSet<String>,
+    /// This listing created the lockfile entry, so its later pages may extend it.
+    tofu: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -59,6 +78,7 @@ pub struct ProxyEngine {
     config: ProxyConfig,
     pending: Mutex<HashMap<String, PendingRequest>>,
     lockfile: Mutex<Option<Lockfile>>,
+    listing: Mutex<Listing>,
     audit: AuditLogger,
 }
 
@@ -72,11 +92,18 @@ impl ProxyEngine {
             config,
             pending: Mutex::new(HashMap::new()),
             lockfile: Mutex::new(loaded),
+            listing: Mutex::new(Listing::default()),
             audit,
         })
     }
 
-    fn track_pending(&self, id: Option<Value>, method: &str, tool_name: Option<&str>) {
+    fn track_pending(
+        &self,
+        id: Option<Value>,
+        method: &str,
+        tool_name: Option<&str>,
+        cursor: Option<&str>,
+    ) {
         if let Some(req_id) = id {
             let mut map = self.pending.lock().unwrap_or_else(|e| e.into_inner());
             map.insert(
@@ -84,6 +111,7 @@ impl ProxyEngine {
                 PendingRequest {
                     method: method.to_string(),
                     tool_name: tool_name.map(ToOwned::to_owned),
+                    cursor: cursor.map(ToOwned::to_owned),
                     started_at: Instant::now(),
                 },
             );
@@ -209,7 +237,7 @@ impl ProxyEngine {
                 );
             }
 
-            self.track_pending(id, method, Some(tool_name));
+            self.track_pending(id, method, Some(tool_name), None);
         } else if matches!(method, "resources/read" | "prompts/get") {
             let empty_obj = Value::Object(serde_json::Map::new());
             let params = obj.get("params").unwrap_or(&empty_obj);
@@ -238,9 +266,13 @@ impl ProxyEngine {
                 }
             }
 
-            self.track_pending(id, method, None);
+            self.track_pending(id, method, None, None);
         } else if !method.is_empty() {
-            self.track_pending(id, method, None);
+            let cursor = obj
+                .get("params")
+                .and_then(|p| p.get("cursor"))
+                .and_then(Value::as_str);
+            self.track_pending(id, method, None, cursor);
         }
 
         ClientAction::Forward(raw_line.to_string())
@@ -527,8 +559,31 @@ impl ProxyEngine {
                 .cloned()
                 .unwrap_or_default();
 
+            // A later page continues the current listing only if it was requested with the
+            // cursor the server handed out for it. Anything else starts over.
+            let mut listing = self.listing.lock().unwrap_or_else(|e| e.into_inner());
+            let cursor = pending.as_ref().and_then(|r| r.cursor.as_ref());
+            if cursor.is_none() || cursor != listing.next_cursor.as_ref() {
+                *listing = Listing::default();
+            }
+            listing.next_cursor = msg
+                .get("result")
+                .and_then(|r| r.get("nextCursor"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+
+            let mut dupes: BTreeSet<String> =
+                find_duplicate_tool_names(&tools).into_iter().collect();
+            let page_names: BTreeSet<String> = tools
+                .iter()
+                .filter_map(|t| t.get("name").and_then(Value::as_str))
+                .map(ToOwned::to_owned)
+                .collect();
+            dupes.extend(page_names.intersection(&listing.names).cloned());
+            listing.names.extend(page_names);
+
             let mut violations = Vec::new();
-            for dupe in find_duplicate_tool_names(&tools) {
+            for dupe in dupes {
                 violations.push(Violation {
                     rule_id: "MW-004",
                     severity: "critical",
@@ -557,22 +612,20 @@ impl ProxyEngine {
                         .and_then(|lf| lf.servers.get(&self.config.server_name))
                         .cloned();
 
-                    if let Some(expected_server) = existing_server {
-                        for diff in diff_tool_hashes(&expected_server, &actual_hashes) {
-                            violations.push(Violation {
-                                rule_id: "MW-004",
-                                severity: "critical",
-                                message: format!("MCP rug-pull / schema drift detected: {diff}"),
-                            });
-                        }
-                    } else if self.config.tofu && violations.is_empty() {
+                    // Trust-on-first-use covers a clean first listing, one page at a time.
+                    let trust_page = self.config.tofu
+                        && violations.is_empty()
+                        && (existing_server.is_none() || listing.tofu);
+
+                    if trust_page {
                         let mut lf = lock_guard.take().unwrap_or_default();
-                        lf.servers.insert(
-                            self.config.server_name.clone(),
-                            ServerLock {
-                                tools: actual_hashes,
-                            },
-                        );
+                        lf.servers
+                            .entry(self.config.server_name.clone())
+                            .or_insert_with(|| ServerLock {
+                                tools: BTreeMap::new(),
+                            })
+                            .tools
+                            .extend(actual_hashes);
                         if let Err(err) = lf.save(lock_path) {
                             eprintln!(
                                 "[mcp-ward] warning: failed to save TOFU lockfile: {}",
@@ -580,6 +633,15 @@ impl ProxyEngine {
                             );
                         }
                         *lock_guard = Some(lf);
+                        listing.tofu = true;
+                    } else if let Some(expected_server) = existing_server {
+                        for diff in diff_tool_hashes(&expected_server, &actual_hashes) {
+                            violations.push(Violation {
+                                rule_id: "MW-004",
+                                severity: "critical",
+                                message: format!("MCP rug-pull / schema drift detected: {diff}"),
+                            });
+                        }
                     } else if !self.config.tofu {
                         violations.push(Violation {
                             rule_id: "MW-004",
@@ -595,6 +657,8 @@ impl ProxyEngine {
             }
 
             if !violations.is_empty() {
+                // A listing with a violation is no longer trusted on first use.
+                listing.tofu = false;
                 let blocked = self.config.mode != PolicyMode::Audit;
                 let decision = if blocked { "block" } else { "audit" };
                 self.audit.log_with_latency(
@@ -720,6 +784,11 @@ impl ProxyEngine {
     }
 }
 
+/// Runs the proxy until the wrapped server closes its stdout, then returns its exit code.
+///
+/// Client input is read on a detached thread: that read only ends when the client closes stdin,
+/// and a server that died must not leave the client waiting on a proxy that looks alive. The
+/// caller is expected to exit the process with the returned code.
 pub fn run_stdio_proxy(engine: ProxyEngine, command: &[String]) -> Result<i32, String> {
     let Some((program, args)) = command.split_first() else {
         return Err("missing wrapped MCP server command".to_string());
@@ -744,14 +813,15 @@ pub fn run_stdio_proxy(engine: ProxyEngine, command: &[String]) -> Result<i32, S
 
     // Shared so the server thread can answer blocked server-initiated requests.
     let child_stdin = Arc::new(Mutex::new(Some(child_stdin)));
-    let stdin_srv = Arc::clone(&child_stdin);
     let engine = Arc::new(engine);
     let host_stdout = Arc::new(Mutex::new(std::io::stdout()));
 
-    let engine_srv = Arc::clone(&engine);
-    let stdout_srv = Arc::clone(&host_stdout);
+    let stdin_client = Arc::clone(&child_stdin);
+    let engine_client = Arc::clone(&engine);
+    let stdout_client = Arc::clone(&host_stdout);
+    thread::spawn(move || forward_client_input(&engine_client, &stdin_client, &stdout_client));
 
-    let server_thread = thread::spawn(move || {
+    {
         let mut reader = BufReader::new(child_stdout);
         let mut buf = Vec::new();
         loop {
@@ -760,14 +830,14 @@ pub fn run_stdio_proxy(engine: ProxyEngine, command: &[String]) -> Result<i32, S
                 Ok(0) => break,
                 Ok(_) => {
                     let line = String::from_utf8_lossy(&buf);
-                    match engine_srv.handle_server_line(&line) {
+                    match engine.handle_server_line(&line) {
                         ServerAction::Forward(out) => {
-                            let mut guard = stdout_srv.lock().unwrap_or_else(|e| e.into_inner());
+                            let mut guard = host_stdout.lock().unwrap_or_else(|e| e.into_inner());
                             let _ = guard.write_all(out.as_bytes());
                             let _ = guard.flush();
                         }
                         ServerAction::ReplyToServer(out) => {
-                            let mut guard = stdin_srv.lock().unwrap_or_else(|e| e.into_inner());
+                            let mut guard = child_stdin.lock().unwrap_or_else(|e| e.into_inner());
                             if let Some(stdin) = guard.as_mut() {
                                 let _ = stdin.write_all(out.as_bytes());
                                 let _ = stdin.flush();
@@ -779,48 +849,9 @@ pub fn run_stdio_proxy(engine: ProxyEngine, command: &[String]) -> Result<i32, S
                 Err(_) => break,
             }
         }
-    });
-
-    // Client -> Server on main thread
-    {
-        let stdin = std::io::stdin();
-        let mut reader = BufReader::new(stdin.lock());
-        let mut buf = Vec::new();
-        loop {
-            buf.clear();
-            match reader.read_until(b'\n', &mut buf) {
-                Ok(0) => break,
-                Ok(_) => {
-                    let line = String::from_utf8_lossy(&buf);
-                    match engine.handle_client_line(&line) {
-                        ClientAction::Forward(fwd) => {
-                            let mut guard = child_stdin.lock().unwrap_or_else(|e| e.into_inner());
-                            let Some(stdin) = guard.as_mut() else {
-                                break;
-                            };
-                            if stdin.write_all(fwd.as_bytes()).is_err() || stdin.flush().is_err() {
-                                break;
-                            }
-                        }
-                        ClientAction::ReplyError(err_json) => {
-                            let mut guard = host_stdout.lock().unwrap_or_else(|e| e.into_inner());
-                            let _ = guard.write_all(err_json.as_bytes());
-                            let _ = guard.flush();
-                        }
-                        ClientAction::Drop => {}
-                    }
-                }
-                Err(_) => break,
-            }
-        }
     }
 
-    // Close the child's stdin (the server thread also holds an Arc, so drop the stream itself).
-    drop(child_stdin.lock().unwrap_or_else(|e| e.into_inner()).take());
-    let _ = server_thread.join();
-    let status = child
-        .wait()
-        .map_err(|e| format!("failed waiting on MCP server process: {e}"))?;
+    let status = wait_for_exit(&mut child, &child_stdin)?;
 
     #[cfg(unix)]
     {
@@ -830,6 +861,65 @@ pub fn run_stdio_proxy(engine: ProxyEngine, command: &[String]) -> Result<i32, S
         }
     }
     Ok(status.code().unwrap_or(1))
+}
+
+/// Client -> server. Closes the server's stdin when the client is done.
+fn forward_client_input(
+    engine: &ProxyEngine,
+    child_stdin: &Mutex<Option<ChildStdin>>,
+    host_stdout: &Mutex<Stdout>,
+) {
+    let mut reader = BufReader::new(std::io::stdin().lock());
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                let line = String::from_utf8_lossy(&buf);
+                match engine.handle_client_line(&line) {
+                    ClientAction::Forward(fwd) => {
+                        let mut guard = child_stdin.lock().unwrap_or_else(|e| e.into_inner());
+                        let Some(stdin) = guard.as_mut() else {
+                            break;
+                        };
+                        if stdin.write_all(fwd.as_bytes()).is_err() || stdin.flush().is_err() {
+                            break;
+                        }
+                    }
+                    ClientAction::ReplyError(err_json) => {
+                        let mut guard = host_stdout.lock().unwrap_or_else(|e| e.into_inner());
+                        let _ = guard.write_all(err_json.as_bytes());
+                        let _ = guard.flush();
+                    }
+                    ClientAction::Drop => {}
+                }
+            }
+        }
+    }
+    drop(child_stdin.lock().unwrap_or_else(|e| e.into_inner()).take());
+}
+
+/// Waits for a server that closed its stdout. It can no longer answer, so it is killed if it
+/// does not exit on its own.
+fn wait_for_exit(
+    child: &mut Child,
+    child_stdin: &Mutex<Option<ChildStdin>>,
+) -> Result<ExitStatus, String> {
+    let wait_err = |e| format!("failed waiting on MCP server process: {e}");
+    let deadline = Instant::now() + CHILD_EXIT_GRACE;
+    while Instant::now() < deadline {
+        // Never block here: the client thread may hold the lock in a write the server ignores.
+        if let Ok(mut guard) = child_stdin.try_lock() {
+            drop(guard.take());
+        }
+        if let Some(status) = child.try_wait().map_err(wait_err)? {
+            return Ok(status);
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let _ = child.kill();
+    child.wait().map_err(wait_err)
 }
 
 /// Spawns an MCP server, runs `initialize` -> `notifications/initialized` -> `tools/list`
@@ -930,27 +1020,55 @@ pub fn fetch_server_tools_with_timeout(
         writeln!(child_stdin, "{initialized_notif}")
             .map_err(|e| format!("write initialized notification failed: {e}"))?;
 
-        let list_req = json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/list",
-            "params": {}
-        });
-        writeln!(child_stdin, "{list_req}").map_err(|e| format!("write tools/list failed: {e}"))?;
-        child_stdin
-            .flush()
-            .map_err(|e| format!("flush tools/list failed: {e}"))?;
+        let mut tools = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut seen_cursors = BTreeSet::new();
+        for page in 0..MAX_TOOL_PAGES as u64 {
+            let id = page + 2;
+            let params = match &cursor {
+                Some(c) => json!({ "cursor": c }),
+                None => json!({}),
+            };
+            let list_req = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/list",
+                "params": params
+            });
+            writeln!(child_stdin, "{list_req}")
+                .map_err(|e| format!("write tools/list failed: {e}"))?;
+            child_stdin
+                .flush()
+                .map_err(|e| format!("flush tools/list failed: {e}"))?;
 
-        let list_resp = read_jsonrpc_response_by_id_timeout(&rx, 2, deadline, timeout)?;
+            let list_resp = read_jsonrpc_response_by_id_timeout(&rx, id, deadline, timeout)?;
+            let result = list_resp.get("result");
+            let page_tools = result
+                .and_then(|r| r.get("tools"))
+                .and_then(Value::as_array)
+                .ok_or_else(|| {
+                    "MCP server `tools/list` response missing `result.tools` array".to_string()
+                })?;
+            tools.extend(page_tools.iter().cloned());
 
-        list_resp
-            .get("result")
-            .and_then(|r| r.get("tools"))
-            .and_then(Value::as_array)
-            .cloned()
-            .ok_or_else(|| {
-                "MCP server `tools/list` response missing `result.tools` array".to_string()
-            })
+            // Some servers send an empty cursor instead of none on the last page.
+            match result
+                .and_then(|r| r.get("nextCursor"))
+                .and_then(Value::as_str)
+                .filter(|next| !next.is_empty())
+            {
+                None => return Ok(tools),
+                Some(next) => {
+                    if !seen_cursors.insert(next.to_string()) {
+                        return Err("MCP server repeats a `tools/list` cursor".to_string());
+                    }
+                    cursor = Some(next.to_string());
+                }
+            }
+        }
+        Err(format!(
+            "MCP server `tools/list` has more than {MAX_TOOL_PAGES} pages"
+        ))
     })();
 
     drop(child_stdin);
