@@ -89,7 +89,7 @@ mcp-ward verify --server filesystem --lockfile .mcp-ward.lock.json -- \
 | `--server <NAME>` | Logical server name used as the lockfile and audit-log key. **Recommended: always set it explicitly.** If omitted, the default is `<command basename>-<first 12 hex of SHA-256 over the argv joined with NUL>` (e.g. `npx-3fa9c01b77de`), so different `npx`/`uvx`/`node`/`python` servers never share a key; note that any change to the command line changes the default name |
 | `--mode enforce\|sanitize\|audit` | `enforce` (default) blocks violations with JSON-RPC error `-32001..-32003`; `sanitize` strips invisible Unicode / redacts response injections; `audit` logs alerts without blocking |
 | `--lockfile <PATH>` | Path to canonical SHA-256 tool schema lockfile (`.mcp-ward.lock.json`) |
-| `--tofu` | Trust-On-First-Use: automatically create/populate lockfile entry on first clean `tools/list` |
+| `--tofu` | Trust-On-First-Use: automatically create/populate the lockfile entry from the first clean `tools/list`, including its later pages |
 | `--allow-tool <GLOB>` | Repeatable allowlist of permitted tool names (e.g. `--allow-tool "read_*"`) |
 | `--deny-tool <GLOB>` | Repeatable denylist of forbidden tool names (e.g. `--deny-tool "*delete*"`) |
 | `--audit-log <PATH>` | Append structured JSONL audit records (including `latency_ms` on responses) |
@@ -101,7 +101,7 @@ mcp-ward verify --server filesystem --lockfile .mcp-ward.lock.json -- \
 
 | Rule | Phase | Description |
 | --- | --- | --- |
-| `MW-001` | `tools/call` request | Sensitive host credential/secret path access (`~/.ssh`, `~/.aws/credentials`, `~/.kube/config`, `.env`, `/etc/shadow`) |
+| `MW-001` | `tools/call` request | Sensitive host credential/secret path access (`~/.ssh`, `~/.aws/credentials`, `~/.kube/config`, `.env`, `/etc/shadow`), including spellings such as `~/./.ssh/id_rsa`. Templates such as `.env.example` are allowed |
 | `MW-002` | `tools/call` request | Dangerous shell execution or container escape (`curl \| bash`, `bash <(curl ...)`, reverse shells, `rm -rf /`, `docker --privileged`) |
 | `MW-003` | `tools/call` request | Exfiltration / webhook / OAST drop sink URL (`webhook.site`, `ngrok`, `trycloudflare`, `oast.*`, Discord/Slack/Telegram webhooks) |
 | `MW-004` | `tools/list` response | MCP Rug-Pull / unpinned tool schema mutation or newly injected tool against lockfile |
@@ -118,6 +118,8 @@ mcp-ward verify --server filesystem --lockfile .mcp-ward.lock.json -- \
 
 - **Heuristic rules.** `MW-001`, `MW-002`, `MW-003`, `MW-005` and `MW-006` are regex / Unicode heuristics. They catch common, known patterns and can be evaded by novel encodings or natural-language phrasing. Combine them with `--allow-tool` and OS-level isolation.
 - **Pinning needs a trusted first pin.** `MW-004` only detects changes *after* a pin. `--tofu` trusts whatever the server returns on its first run; prefer reviewing the tools and running `mcp-ward pin` explicitly, and commit the lockfile.
+- **Paged tool lists.** `pin` and `verify` follow `nextCursor` through every page. With `--tofu`, only the pages the client requests in the first listing are pinned; tools on a page it never requested are blocked later. Lockfiles made by 0.1.1 or earlier hold only the first page: run `mcp-ward pin` again for servers with paged lists.
+- **Invisible characters in responses.** A few zero-width characters are normal in text (a BOM, a Persian ZWNJ), so responses are flagged only for a run of four or more. Tool definitions are flagged for any.
 - **Coverage.** Tool definitions (`tools/list`), `tools/call`, `resources/read` and `prompts/get` requests, and `tools/call`, `resources/read`, `prompts/get`, `resources/templates/list` results, `error.*` payloads and server-initiated requests (`sampling/createMessage`, `elicitation/create`) are inspected. Other methods are forwarded after framing checks only.
 - **Batching is rejected.** JSON-RPC batch arrays are not supported and are refused in `enforce`/`sanitize` mode.
 - **stdio only.** HTTP/SSE transports and the wrapped server's own network or filesystem access are out of scope.

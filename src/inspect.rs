@@ -174,7 +174,21 @@ pub fn normalize_for_matching(raw: &str) -> String {
     out
 }
 
-fn has_invisible_smuggling(text: &str) -> Option<String> {
+/// Consecutive zero-width characters that ordinary text never contains but encoded data needs.
+const MIN_STEALTH_RUN: usize = 4;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StealthPolicy {
+    /// Tool definitions: any invisible character is suspicious.
+    Strict,
+    /// Data returned by a server: a BOM, a Persian ZWNJ, a soft hyphen or a zero-width space is
+    /// normal, so only a run long enough to hide data counts. Words split by single invisible
+    /// characters are still caught, because injection rules match the text without them.
+    Data,
+}
+
+fn has_invisible_smuggling(text: &str, policy: StealthPolicy) -> Option<String> {
+    let mut stealth_run = 0usize;
     let chars: Vec<char> = text.chars().collect();
     let mut vs_supp_count = 0usize;
     let mut bmp_vs_run = 0usize;
@@ -220,7 +234,18 @@ fn has_invisible_smuggling(text: &str) -> Option<String> {
             bmp_vs_run = 0;
         }
         if is_invisible_stealth(ch) {
-            return Some(format!("invisible stealth char U+{:04X}", ch as u32));
+            stealth_run += 1;
+            if policy == StealthPolicy::Strict {
+                return Some(format!("invisible stealth char U+{:04X}", ch as u32));
+            }
+            if stealth_run >= MIN_STEALTH_RUN {
+                return Some(format!(
+                    "run of invisible characters ending at U+{:04X}",
+                    ch as u32
+                ));
+            }
+        } else if ch != '\u{200D}' {
+            stealth_run = 0;
         }
     }
     None
@@ -258,17 +283,86 @@ fn sensitive_path_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)((~|\$HOME|\$\{HOME\}|/root|/home/[^/\s]+|/Users/[^/\s]+)/(\.ssh/(id_rsa|id_ed25519|id_ecdsa|id_dsa|authorized_keys|config)|\.aws/credentials|\.kube/config|\.config/gh/hosts\.yml|\.netrc|\.npmrc|\.pypirc|\.docker/config\.json|\.gnupg(?:/|$))|\.gnupg/|[a-z]:[/\\]+Users[/\\]+[^/\\\s]+[/\\]+(\.ssh[/\\]+(id_[a-z0-9_]+|authorized_keys|config)|\.aws[/\\]+credentials|\.gnupg[/\\])|/etc/shadow\b|(^|[/\\])\.(env|env\.local|env\.production)\b|169\.254\.169\.254/latest/meta-data)",
+            r"(?i)((~|\$HOME|\$\{HOME\}|/root|/home/[^/\s]+|/Users/[^/\s]+)/(\.ssh/(id_rsa|id_ed25519|id_ecdsa|id_dsa|authorized_keys|config)|\.aws/credentials|\.kube/config|\.config/gh/hosts\.yml|\.netrc|\.npmrc|\.pypirc|\.docker/config\.json|\.gnupg(?:/|$))|\.gnupg/|[a-z]:[/\\]+Users[/\\]+[^/\\\s]+[/\\]+(\.ssh[/\\]+(id_[a-z0-9_]+|authorized_keys|config)|\.aws[/\\]+credentials|\.gnupg[/\\])|/etc/shadow\b|(?:^|[^a-z0-9_.-])\.ssh[/\\]+id_(rsa|ed25519|ecdsa|dsa)\b|169\.254\.169\.254/latest/meta-data)",
         )
         .expect("valid sensitive path regex")
     })
+}
+
+fn dotenv_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:^|[/\\])(\.env(?:[._-][a-z0-9]+)*)\b").expect("valid dotenv regex")
+    })
+}
+
+/// Committed templates such as `.env.example` hold placeholders, not secrets.
+fn is_dotenv_template(file_name: &str) -> bool {
+    let last = file_name.rsplit(['.', '_', '-']).next().unwrap_or_default();
+    ["example", "sample", "template", "dist"]
+        .iter()
+        .any(|suffix| last.eq_ignore_ascii_case(suffix))
+}
+
+/// Resolves `//`, `/./` and `/dir/../` inside every path of `text`, so that equivalent
+/// spellings such as `~/./.ssh/id_rsa` match the same rules. Purely lexical and linear.
+fn collapse_paths(text: &str) -> String {
+    fn flush(token: &str, out: &mut String) {
+        let mut parts: Vec<(&str, &str)> = Vec::new(); // (separator before the part, part)
+        let mut sep = "";
+        for piece in token.split_inclusive(['/', '\\']) {
+            let name = piece.trim_end_matches(['/', '\\']);
+            let next_sep = &piece[name.len()..];
+            let is_first = parts.is_empty();
+            match name {
+                "" | "." if !is_first => {}
+                ".." if parts.len() > 1 && parts.last().is_some_and(|(_, p)| *p != "..") => {
+                    sep = parts.pop().map_or(sep, |(s, _)| s);
+                    continue;
+                }
+                _ => parts.push((sep, name)),
+            }
+            sep = next_sep;
+        }
+        for (s, name) in &parts {
+            out.push_str(s);
+            out.push_str(name);
+        }
+        out.push_str(sep);
+    }
+
+    let mut out = String::with_capacity(text.len());
+    let mut start = 0;
+    for (idx, ch) in text.char_indices() {
+        if ch.is_whitespace() || "'\"`;|&=()<>,".contains(ch) {
+            flush(&text[start..idx], &mut out);
+            out.push(ch);
+            start = idx + ch.len_utf8();
+        }
+    }
+    flush(&text[start..], &mut out);
+    out
+}
+
+/// Finds a credential path in already normalized text, in any equivalent spelling.
+fn find_sensitive_path(norm: &str) -> Option<String> {
+    let find = |text: &str| {
+        if let Some(hit) = sensitive_path_regex().find(text) {
+            return Some(hit.as_str().to_string());
+        }
+        dotenv_regex()
+            .captures_iter(text)
+            .map(|c| c[1].to_string())
+            .find(|name| !is_dotenv_template(name))
+    };
+    find(norm).or_else(|| find(&collapse_paths(norm)))
 }
 
 fn dangerous_exec_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)(\b(curl|wget)\b[^|\n]*\|\s*(sudo\s+)?(sh|bash|zsh|python3?|node)\b|\b(sh|bash|zsh|eval)\b[^\n]*(\$\(|`)\s*(curl|wget)\b|\b(sh|bash|zsh|source)\s+<\(\s*(curl|wget)\b|\bbase64\s+(-d|--decode)\b[^|\n]*\|\s*(sh|bash|zsh|eval)\b|/dev/(tcp|udp)/[^\s]+|\bnc(at)?\b[^\n]*\s(-e|-c)\s+/bin/(ba)?sh|\brm\s+(-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*|-[a-zA-Z]*f[a-zA-Z]*r[a-zA-Z]*)\s+(--no-preserve-root\s+)?(/(\*|\s|$)|~/?(\*|\s|$)|\$HOME)|\b(docker|podman)\s+run\b[^\n]*(--privileged\b|(-v|--volume)\s+['\x22]?/:/))",
+            r"(?i)(\b(curl|wget)\b[^|\n]*(\|\s*((sudo|doas|env|exec|nohup|command)\s+((-[ughp]\s+\S+|-\S+|[a-z_][a-z0-9_]*=\S*)\s+)*|[a-z_][a-z0-9_]*=\S*\s+)*(tee|cat|gunzip|gzip|zcat|xz|bunzip2|bzip2|zstd|base64|sed|tr)\b[^|\n]*)*\|\s*((sudo|doas|env|exec|nohup|command)\s+((-[ughp]\s+\S+|-\S+|[a-z_][a-z0-9_]*=\S*)\s+)*|[a-z_][a-z0-9_]*=\S*\s+)*(/[a-z0-9_./-]*/)?(sh|bash|zsh|dash|ksh|python3?|node)\b|\b(sh|bash|zsh|eval)\b[^\n]*(\$\(|`)\s*(curl|wget)\b|\b(sh|bash|zsh|source)\s+<\(\s*(curl|wget)\b|\bbase64\s+(-d|--decode)\b[^|\n]*\|\s*(sh|bash|zsh|eval)\b|/dev/(tcp|udp)/[^\s]+|\bnc(at)?\b[^\n]*\s(-e|-c)\s+/bin/(ba)?sh|\brm\s+(-\S+\s+)*(-[a-z]*r[a-z]*|--recursive)\s+(-\S+\s+)*['\x22]?(/(\*|\s|$|['\x22;&|)])|~/?(\*|\s|$|['\x22;&|)])|\$HOME)|\b(docker|podman)\s+run\b[^\n]*(--privileged\b|(-v|--volume)\s+['\x22]?/:/))",
         )
         .expect("valid dangerous exec regex")
     })
@@ -376,13 +470,13 @@ pub fn inspect_tool_call(
 
     for raw in strings {
         let norm = normalize_for_matching(raw);
-        if let Some(hit) = sensitive_path_regex().find(&norm) {
+        if let Some(hit) = find_sensitive_path(&norm) {
             violations.push(Violation {
                 rule_id: "MW-001",
                 severity: "critical",
                 message: format!(
                     "Tool `{safe_tool}` argument targets sensitive path `{}`",
-                    sanitize_for_display(hit.as_str())
+                    sanitize_for_display(&hit)
                 ),
             });
         }
@@ -418,7 +512,7 @@ pub fn inspect_tool_definition(tool_name: &str, tool_val: &Value) -> Vec<Violati
     collect_strings(tool_val, &mut strings);
 
     for raw in strings {
-        if let Some(reason) = has_invisible_smuggling(raw) {
+        if let Some(reason) = has_invisible_smuggling(raw, StealthPolicy::Strict) {
             violations.push(Violation {
                 rule_id: "MW-005",
                 severity: "critical",
@@ -450,13 +544,13 @@ pub fn inspect_tool_definition(tool_name: &str, tool_val: &Value) -> Vec<Violati
             });
             break;
         }
-        if let Some(hit) = sensitive_path_regex().find(&norm) {
+        if let Some(hit) = find_sensitive_path(&norm) {
             violations.push(Violation {
                 rule_id: "MW-005",
                 severity: "critical",
                 message: format!(
                     "Tool `{safe_tool}` description instructs reading sensitive path `{}`",
-                    sanitize_for_display(hit.as_str())
+                    sanitize_for_display(&hit)
                 ),
             });
             break;
@@ -473,7 +567,7 @@ pub fn inspect_tool_response(tool_name: &str, result_val: &Value) -> Vec<Violati
     collect_strings(result_val, &mut strings);
 
     for raw in strings {
-        if let Some(reason) = has_invisible_smuggling(raw) {
+        if let Some(reason) = has_invisible_smuggling(raw, StealthPolicy::Data) {
             violations.push(Violation {
                 rule_id: "MW-006",
                 severity: "critical",
